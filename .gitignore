@@ -2,3 +2,5 @@
 /.env
 /models/
 *.log
+__pycache__/
+*.py[cod]
