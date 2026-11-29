@@ -35,7 +35,7 @@ flowchart LR
 
 The serving path and direct local path are separate ways to run inference. In the serving path, Rust accepts and streams API requests while vLLM performs model inference. In the local path, the Rust `infer` executable loads the local model itself with Candle and runs one prompt on the CPU by default, or on CUDA when built with the CUDA feature and explicitly selected/available.
 
-For a small educational example of a Transformer that reuses one decoder block in a loop, see [`examples/looped_transformer`](examples/looped_transformer/README.md). It is separate from the pretrained-model inference paths described here.
+For educational examples of conventional, looped, mixture-of-experts, and adaptive-halting Transformers, see [`examples/looped_transformer`](examples/looped_transformer/README.md). They are separate from the pretrained-model inference paths described here.
 
 ## Requirements
 

@@ -61,21 +61,61 @@ the same generated sequence data:
 4. **MoE Transformer** — uses two attention blocks; each token is routed to its
    top two of four feed-forward experts.
 
-```text
-Linear:        sequence ── flatten ── linear head ── scalar
+### Conventional Transformer
 
-Conventional: sequence ── embed ── [block 1] ── [block 2] ── pool ── scalar
-                                      own weights    own weights
+Each encoder block has its own learned weights.
 
-Looped:        sequence ── embed ── [shared block] ──┐
-                                     ▲               │
-                                     └── repeat 2x ──┘── pool ── scalar
+```mermaid
+flowchart LR
+    I["Input sequence<br/>8 positions x 4 features"] --> E["Feature projection<br/>+ position embeddings"]
+    E --> B1["Encoder block 1<br/>self-attention + MLP<br/>weights A"]
+    B1 --> B2["Encoder block 2<br/>self-attention + MLP<br/>weights B"]
+    B2 --> P["Mean pool"] --> H["Regression head"] --> Y["Scalar prediction"]
+```
 
-MoE:           sequence ── embed ── attention ── router ──┬─ expert 1 ─┐
-                                                           ├─ expert 2 ─┤
-                                                           ├─ expert 3 ─┤─ weighted sum
-                                                           └─ expert 4 ─┘
-                                  (top 2 experts per token)       ── pool ── scalar
+### Looped Transformer
+
+Both passes call the same block instance, reusing the same learned weights.
+
+```mermaid
+flowchart LR
+    I["Input sequence<br/>8 positions x 4 features"] --> E["Feature projection<br/>+ position embeddings"]
+    E --> B1["Shared encoder block<br/>pass 1, weights W"]
+    B1 --> B2["Same encoder block<br/>pass 2, weights W"]
+    B2 --> P["Mean pool"] --> H["Regression head"] --> Y["Scalar prediction"]
+```
+
+### Mixture-of-Experts Transformer
+
+The model has two MoE blocks. Each token is routed independently to its top
+two feed-forward experts in each block.
+
+```mermaid
+flowchart LR
+    I["Input sequence<br/>8 positions x 4 features"] --> E["Feature projection<br/>+ position embeddings"]
+    E --> B1["MoE block 1"]
+    B1 --> B2["MoE block 2<br/>separate router and experts"]
+    B2 --> P["Mean pool"] --> H["Regression head"] --> Y["Scalar prediction"]
+```
+
+Inside each MoE block, attention runs first; the router then selects experts
+for the feed-forward update.
+
+```mermaid
+flowchart LR
+    X["Hidden states"] --> A["Self-attention<br/>+ residual"]
+    A --> R["Router<br/>select top 2 of 4"]
+    R -->|route and gate| E1["Expert 1 MLP"]
+    R -->|route and gate| E2["Expert 2 MLP"]
+    R -->|route and gate| E3["Expert 3 MLP"]
+    R -->|route and gate| E4["Expert 4 MLP"]
+    E1 --> S["Weighted sum<br/>of selected experts"]
+    E2 --> S
+    E3 --> S
+    E4 --> S
+    A --> RES["Residual add"]
+    S --> RES
+    RES --> O["Updated hidden states"]
 ```
 
 The target is generated locally: each sequence position contributes a
@@ -145,6 +185,65 @@ lower latency: the model still pays for its router and dispatch, and small
 workloads often do not benefit from expert parallelism. Accuracy and latency
 are separate metrics; choose according to the actual task and hardware.
 
+## Adaptive halting-head example
+
+`AdaptiveLoopedTransformerRegressor` adds a learned halting head to the shared
+encoder block. After each pass, the head estimates whether the sequence should
+stop. Inference enforces a minimum of 1 and a maximum of 4 passes, with a
+default halt threshold of 0.5.
+
+```mermaid
+flowchart LR
+    I["Input sequence"] --> E["Feature + position embeddings"]
+    E --> B["Shared encoder block"]
+    B --> H["Halting head<br/>stop probability"]
+    H -->|below threshold; under max| B
+    H -->|threshold reached| O["Use this pass prediction"]
+    B -->|maximum pass reached| O
+    O --> P["Mean pool + regression head"]
+```
+
+Training unrolls all candidate passes, trains the regression output at each
+pass, and picks a stopping target per sample from the pass with the lowest
+regression error plus a loop-compute cost. A binary-cross-entropy loss teaches
+the halting head to predict that target. Inference uses the learned head with
+hard minimum/maximum bounds. This is a small supervised-halting demo, not a
+production adaptive-computation implementation.
+
+Run the adaptive model against fixed 2-pass and 4-pass baselines:
+
+```bash
+uv run --no-project python train_adaptive.py
+```
+
+The script uses the same deterministic synthetic regression task as the
+comparison above. It writes `results/adaptive_halting_metrics.json` and
+`results/adaptive_halting_curves.png`. `--ponder-weight` adjusts how much extra
+passes cost in the halting targets.
+
+### Recorded adaptive run
+
+This run uses the same seed, data sizes, epochs, and RTX 3050 Laptop GPU as the
+previous comparison. Latency is p50 measured over 50 individual validation
+examples; the adaptive model's actual pass count depends on each example.
+
+| Model | Validation MSE | Average passes | CUDA p50 latency | CPU p50 latency |
+|---|---:|---:|---:|---:|
+| Fixed 2 passes | **0.007786** | 2.00 | 0.391 ms | 0.263 ms |
+| Fixed 4 passes | 0.010052 | 4.00 | 0.684 ms | 0.561 ms |
+| Adaptive, 1–4 passes | 0.010709 | 3.08 | 1.488 ms | 0.794 ms |
+
+![Adaptive halting training and validation curves](results/adaptive_halting_curves.png)
+
+On the 160 validation examples, the learned head stopped after 1 pass for 49
+examples and used the 4-pass cap for 111; it did not select 2 or 3 passes in
+this run. The fixed 2-pass model had the best validation error. Although the
+adaptive model used fewer passes on average than the fixed 4-pass model, its
+latency was higher on this small workload because eager per-pass control flow
+and halting checks cost more than the saved computation. These toy results
+show that adaptive halting must be trained and measured for the actual task
+and runtime; adding a halt head does not guarantee better accuracy or speed.
+
 ## Run the focused tests
 
 ```bash
@@ -163,6 +262,9 @@ tokenization, training, or text generation.
 - `LoopedTransformer.forward` embeds token IDs, constructs the causal mask,
   repeatedly calls the same block instance, then maps hidden states to logits.
 - `benchmark_models.py` defines the linear, conventional, looped, and MoE
-  regression architectures.
+  regression architectures, including bounded adaptive halting.
+- `train_adaptive.py` trains and compares the adaptive head with fixed-depth
+  shared-block baselines.
 - `test_looped_transformer.py` and `test_benchmark_models.py` cover output
-  shapes, shared weights, expert routing, causal masking, and sequence limits.
+  shapes, shared weights, expert routing, causal masking, sequence limits,
+  and adaptive halting guardrails.
