@@ -37,6 +37,8 @@ The serving path and direct local path are separate ways to run inference. In th
 
 For educational examples of conventional, looped, mixture-of-experts, and adaptive-halting Transformers, see [`examples/looped_transformer`](examples/looped_transformer/README.md). They are separate from the pretrained-model inference paths described here.
 
+For a visual walkthrough of CUDA execution, CMOS transistor examples, and the RTX 3050 Laptop GPU, A100, H100, and B300 architectures, open the self-contained [GPU architecture guide](examples/gpu_architecture/index.html).
+
 ## Requirements
 
 - Docker Engine with Docker Compose v2.
@@ -194,14 +196,15 @@ cargo run --release --features cuda --bin infer -- \
 
 Use `--device cpu` to force CPU, `--device cuda` to require CUDA, or `--device auto` (the default) to try CUDA and fall back to CPU. The model path defaults to the repository's `models/SmolLM2-135M-Instruct` folder. Tokens are decoded and flushed to the terminal as generation proceeds; the final incomplete word/punctuation is flushed when generation ends. Rust dependencies are downloaded and compiled on the first run; the tokenizer dependency requires a C++ compiler. The downloaded weights stay local and Git-ignored.
 
-## Local Hugging Face inference (CPU)
+## Local Hugging Face inference (CPU or CUDA)
 
-For a lightweight local smoke test that does not require vLLM or a GPU, the repository can use the `HuggingFaceTB/SmolLM2-135M-Instruct` model (135 million parameters). The Python Conda environment is named `rusty_inference`; use CPU PyTorch when the host GPU runtime is unavailable:
+For a lightweight local smoke test that does not require vLLM, the repository can use the `HuggingFaceTB/SmolLM2-135M-Instruct` model (135 million parameters). The Python Conda environment is named `rusty_inference`. Install the CUDA 12.8 PyTorch wheel to enable NVIDIA GPU inference; PyTorch includes its CUDA runtime, so `nvcc` is not required for this Python example. The NVIDIA driver must be installed and `nvidia-smi` must work:
 
 ```bash
 conda create --override-channels -c conda-forge -n rusty_inference python=3.11 pip -y
-conda run -n rusty_inference python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+conda run -n rusty_inference python -m pip install torch --index-url https://download.pytorch.org/whl/cu128
 conda run -n rusty_inference python -m pip install transformers huggingface_hub safetensors
+conda run -n rusty_inference python -c "import torch; print(torch.__version__, torch.version.cuda, torch.cuda.is_available()); print(torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CUDA unavailable')"
 ```
 
 Download the model into the Git-ignored `models/` directory:
@@ -217,10 +220,11 @@ Run local inference using the downloaded model:
 
 ```bash
 conda run -n rusty_inference python scripts/infer.py \
+  --device auto \
   --prompt "What is 2 + 2? Reply with only the number."
 ```
 
-The script loads only from the local model folder, runs generation on CPU, and prints the generated answer. The first download and inference require internet only for downloading model files; subsequent runs can use the local copy. Model files are excluded from Git by `.gitignore`.
+The script loads only from the local model folder, uses CUDA when available, and otherwise falls back to CPU. Pass `--device cuda` to require the GPU or `--device cpu` to force CPU. The first download and inference require internet only for downloading model files; subsequent runs can use the local copy. Model files are excluded from Git by `.gitignore`.
 
 ## Tests
 
