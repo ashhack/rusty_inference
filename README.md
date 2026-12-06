@@ -196,6 +196,22 @@ cargo run --release --features cuda --bin infer -- \
 
 Use `--device cpu` to force CPU, `--device cuda` to require CUDA, or `--device auto` (the default) to try CUDA and fall back to CPU. The model path defaults to the repository's `models/SmolLM2-135M-Instruct` folder. Tokens are decoded and flushed to the terminal as generation proceeds; the final incomplete word/punctuation is flushed when generation ends. Rust dependencies are downloaded and compiled on the first run; the tokenizer dependency requires a C++ compiler. The downloaded weights stay local and Git-ignored.
 
+### Run the local streaming chat app
+
+The local chat server loads SmolLM2 once, serves the frontend at `http://127.0.0.1:8081`, and streams generated text to the browser. The sidebar reports browser-measured time to first visible token and full response time, backend decode tokens/second, and live GPU utilization, VRAM, and temperature from `nvidia-smi`:
+
+```bash
+cargo run --release --bin local_chat -- --device cpu
+```
+
+The server defaults to `--device auto`; `--device cpu` is reliable on a CPU-only build. To run inference on CUDA, install the CUDA Toolkit (including `nvcc`) and build with `--features cuda`, then launch with `--device cuda`:
+
+```bash
+cargo run --release --features cuda --bin local_chat -- --device cuda
+```
+
+GPU telemetry is independent of the inference device. If the app says inference is on CPU, GPU utilization may remain low even though the sidebar continues to report the host GPU's actual usage.
+
 ## Local Hugging Face inference (CPU or CUDA)
 
 For a lightweight local smoke test that does not require vLLM, the repository can use the `HuggingFaceTB/SmolLM2-135M-Instruct` model (135 million parameters). The Python Conda environment is named `rusty_inference`. Install the CUDA 12.8 PyTorch wheel to enable NVIDIA GPU inference; PyTorch includes its CUDA runtime, so `nvcc` is not required for this Python example. The NVIDIA driver must be installed and `nvidia-smi` must work:
