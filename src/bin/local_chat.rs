@@ -18,7 +18,10 @@ use clap::Parser;
 use futures_util::stream;
 use rusty_inference::local_inference::{ChatMessage, DeviceChoice, LocalSmolModel};
 use serde::{Deserialize, Serialize};
-use tokio::{process::Command, sync::mpsc};
+use tokio::{
+    process::Command,
+    sync::{Mutex as AsyncMutex, RwLock, mpsc},
+};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
@@ -41,7 +44,9 @@ struct Args {
 #[derive(Clone)]
 struct AppState {
     model: Arc<Mutex<LocalSmolModel>>,
-    device_name: &'static str,
+    model_dir: Arc<PathBuf>,
+    device: Arc<RwLock<DeviceChoice>>,
+    switch_lock: Arc<AsyncMutex<()>>,
 }
 
 #[derive(Deserialize)]
@@ -58,6 +63,18 @@ struct HealthResponse {
     status: &'static str,
     model: &'static str,
     device: &'static str,
+}
+
+#[derive(Deserialize)]
+struct DeviceSwitchRequest {
+    device: DeviceChoice,
+}
+
+#[derive(Serialize)]
+struct DeviceStatus {
+    device: DeviceChoice,
+    device_name: &'static str,
+    cuda_enabled: bool,
 }
 
 #[derive(Serialize)]
@@ -96,14 +113,22 @@ async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     let model = LocalSmolModel::load(&args.model, args.device)
         .with_context(|| format!("failed to load model from {}", args.model.display()))?;
+    let active_device = if model.is_cuda() {
+        DeviceChoice::Cuda
+    } else {
+        DeviceChoice::Cpu
+    };
     let device_name = model.device_name();
     let state = AppState {
         model: Arc::new(Mutex::new(model)),
-        device_name,
+        model_dir: Arc::new(args.model),
+        device: Arc::new(RwLock::new(active_device)),
+        switch_lock: Arc::new(AsyncMutex::new(())),
     };
     let app = Router::new()
         .route("/", get(index))
         .route("/health", get(health))
+        .route("/api/device", get(device_status).post(switch_device))
         .route("/api/gpu", get(gpu_metrics))
         .route("/v1/chat/completions", post(chat_completions))
         .with_state(state);
@@ -129,11 +154,117 @@ async fn index() -> axum::response::Html<&'static str> {
 }
 
 async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
+    let device = *state.device.read().await;
     Json(HealthResponse {
         status: "ok",
         model: "SmolLM2-135M-Instruct",
-        device: state.device_name,
+        device: device_name(device),
     })
+}
+
+async fn device_status(State(state): State<AppState>) -> Json<DeviceStatus> {
+    Json(device_status_for(*state.device.read().await))
+}
+
+async fn switch_device(
+    State(state): State<AppState>,
+    Json(request): Json<DeviceSwitchRequest>,
+) -> Response<Body> {
+    if request.device == DeviceChoice::Auto {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "Choose either cpu or cuda"})),
+        )
+            .into_response();
+    }
+    if request.device == DeviceChoice::Cuda && !cfg!(feature = "cuda") {
+        return (
+            StatusCode::NOT_IMPLEMENTED,
+            Json(serde_json::json!({
+                "error": "GPU inference is unavailable because this server was built without CUDA. Rebuild with --features cuda."
+            })),
+        )
+            .into_response();
+    }
+
+    let _switch_guard = state.switch_lock.lock().await;
+    if *state.device.read().await == request.device {
+        return Json(device_status_for(request.device)).into_response();
+    }
+
+    let model_dir = Arc::clone(&state.model_dir);
+    let requested_device = request.device;
+    let candidate = match tokio::task::spawn_blocking(move || {
+        LocalSmolModel::load(model_dir.as_path(), requested_device)
+    })
+    .await
+    {
+        Ok(Ok(model)) => model,
+        Ok(Err(error)) => {
+            warn!(%error, "could not move local model to requested device");
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({"error": format!("Could not activate {}: {error:#}", device_name(request.device))})),
+            )
+                .into_response();
+        }
+        Err(error) => {
+            warn!(%error, "device-switch model loading task failed");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "Model loading task failed"})),
+            )
+                .into_response();
+        }
+    };
+
+    let model = Arc::clone(&state.model);
+    let replace_result = tokio::task::spawn_blocking(move || {
+        let mut active_model = model
+            .lock()
+            .map_err(|error| anyhow!("model lock was poisoned: {error}"))?;
+        *active_model = candidate;
+        Ok::<(), anyhow::Error>(())
+    })
+    .await;
+    match replace_result {
+        Ok(Ok(())) => {
+            *state.device.write().await = request.device;
+            Json(device_status_for(request.device)).into_response()
+        }
+        Ok(Err(error)) => {
+            warn!(%error, "could not activate model on requested device");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "Could not activate the loaded model"})),
+            )
+                .into_response()
+        }
+        Err(error) => {
+            warn!(%error, "device-switch model replacement task failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "Model activation task failed"})),
+            )
+                .into_response()
+        }
+    }
+}
+
+fn device_status_for(device: DeviceChoice) -> DeviceStatus {
+    DeviceStatus {
+        device,
+        device_name: device_name(device),
+        cuda_enabled: cfg!(feature = "cuda"),
+    }
+}
+
+fn device_name(device: DeviceChoice) -> &'static str {
+    match device {
+        DeviceChoice::Cpu => "CPU",
+        DeviceChoice::Cuda => "CUDA GPU 0",
+        DeviceChoice::Auto => "automatic",
+    }
 }
 
 async fn gpu_metrics() -> impl IntoResponse {

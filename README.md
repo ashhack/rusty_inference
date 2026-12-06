@@ -198,7 +198,7 @@ Use `--device cpu` to force CPU, `--device cuda` to require CUDA, or `--device a
 
 ### Run the local streaming chat app
 
-The local chat server loads SmolLM2 once, serves the frontend at `http://127.0.0.1:8081`, and streams generated text to the browser. The sidebar reports browser-measured time to first visible token and full response time, backend decode tokens/second, and live GPU utilization, VRAM, and temperature from `nvidia-smi`:
+The local chat server loads SmolLM2 once, serves the frontend at `http://127.0.0.1:8081`, and streams generated text to the browser. The CPU/GPU selector switches the resident model when changed; normal chat requests reuse the loaded model and only create per-request generation state. GPU selection is available when the server is built with CUDA support. The sidebar reports browser-measured time to first visible token and full response time, backend decode tokens/second, and live GPU utilization, VRAM, and temperature from `nvidia-smi`:
 
 ```bash
 cargo run --release --bin local_chat -- --device cpu

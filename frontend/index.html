@@ -76,6 +76,11 @@
     h1 { margin: 0; font-size: 14px; font-weight: 700; }
     .subheading { margin-top: 3px; color: var(--muted); font-size: 11px; }
     .local-pill { padding: 6px 9px; border: 1px solid #385239; border-radius: 999px; color: var(--green); background: #18251b; font-size: 10px; font-weight: 700; letter-spacing: .08em; }
+    .header-actions { display: flex; align-items: center; gap: 9px; }
+    .device-toggle { display: inline-flex; gap: 3px; padding: 3px; border: 1px solid var(--line); border-radius: 10px; background: #0e151d; }
+    .device-button { min-width: 42px; padding: 5px 8px; border: 0; border-radius: 7px; background: transparent; color: var(--muted); cursor: pointer; font-size: 10px; font-weight: 750; }
+    .device-button[aria-pressed="true"] { background: #293a25; color: var(--green); }
+    .device-button:disabled { cursor: not-allowed; opacity: .45; }
 
     .messages { display: flex; flex-direction: column; gap: 20px; overflow-y: auto; padding: 24px clamp(16px, 5vw, 64px); }
     .message { display: grid; grid-template-columns: 30px minmax(0, 1fr); gap: 12px; max-width: 860px; width: 100%; margin: 0 auto; }
@@ -163,6 +168,8 @@
       .chat-heading { padding: 13px; }
       .messages { padding: 18px 13px; }
       .side-panel { display: block; }
+      .header-actions { gap: 5px; }
+      .local-pill { padding: 5px 6px; font-size: 8px; }
       .gpu-head, .gpu-grid, .gpu-note { display: flex; }
       .gpu-grid { display: grid; }
       .gpu-note { display: block; }
@@ -187,7 +194,13 @@
             <div class="model-icon" aria-hidden="true">✳</div>
             <div><h1>SmolLM2 · 135M Instruct</h1><div class="subheading">Local model · Rust + Candle</div></div>
           </div>
-          <span class="local-pill">ON DEVICE</span>
+          <div class="header-actions">
+            <div class="device-toggle" role="group" aria-label="Inference device">
+              <button class="device-button" id="cpu-device" type="button" data-device="cpu" aria-pressed="true">CPU</button>
+              <button class="device-button" id="gpu-device" type="button" data-device="cuda" aria-pressed="false" disabled title="Build the Rust server with CUDA to enable GPU inference">GPU</button>
+            </div>
+            <span class="local-pill">LOCAL</span>
+          </div>
         </div>
 
         <div class="messages" id="messages" aria-live="polite">
@@ -260,6 +273,8 @@
     const errorBanner = document.querySelector("#error-banner");
     const history = [];
     let busy = false;
+    let deviceSwitching = false;
+    let cudaEnabled = false;
 
     function setMetric(id, value, unit = "") {
       const target = document.querySelector(`#${id}`);
@@ -323,7 +338,7 @@
     }
 
     async function sendMessage(text) {
-      if (busy || !text.trim()) return;
+      if (busy || deviceSwitching || !text.trim()) return;
       busy = true;
       errorBanner.classList.remove("visible");
       sendButton.disabled = true;
@@ -378,27 +393,86 @@
         document.querySelector("#request-state").textContent = "Error";
       } finally {
         busy = false;
-        sendButton.disabled = false;
+        sendButton.disabled = deviceSwitching;
         promptEl.focus();
+      }
+    }
+
+    function renderDeviceStatus(status) {
+      const isCuda = status.device === "cuda";
+      cudaEnabled = status.cuda_enabled;
+      for (const button of document.querySelectorAll(".device-button")) {
+        const selected = button.dataset.device === status.device;
+        button.setAttribute("aria-pressed", String(selected));
+        button.disabled = deviceSwitching || (button.dataset.device === "cuda" && !status.cuda_enabled);
+      }
+      const note = document.querySelector("#device-note");
+      note.className = `device-note ${isCuda ? "gpu" : ""}`;
+      if (isCuda) {
+        note.textContent = "Inference is on CUDA GPU 0. The model stays loaded there and is reused for every request.";
+      } else if (status.cuda_enabled) {
+        note.textContent = "Inference is on CPU. Select GPU to move the loaded model; it will then stay resident between requests.";
+      } else {
+        note.textContent = "Inference is on CPU. GPU switching requires rebuilding the server with --features cuda.";
+      }
+    }
+
+    async function refreshDevice() {
+      const response = await fetch("/api/device", { cache: "no-store" });
+      const status = await response.json();
+      if (!response.ok) throw new Error(status.error || "Could not read the inference device.");
+      renderDeviceStatus(status);
+    }
+
+    async function switchDevice(device) {
+      if (deviceSwitching) return;
+      if (device === "cuda" && document.querySelector("#gpu-device").disabled) return;
+      const current = document.querySelector(`[data-device="${device}"]`);
+      if (current.getAttribute("aria-pressed") === "true") return;
+
+      deviceSwitching = true;
+      sendButton.disabled = true;
+      for (const button of document.querySelectorAll(".device-button")) button.disabled = true;
+      document.querySelector("#request-state").textContent = "Loading model";
+      document.querySelector("#device-note").textContent =
+        `Loading SmolLM2 on ${device === "cuda" ? "the GPU" : "the CPU"} once; requests will reuse it after the switch.`;
+      errorBanner.classList.remove("visible");
+      try {
+        const response = await fetch("/api/device", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ device })
+        });
+        const status = await response.json();
+        if (!response.ok) throw new Error(status.error || `Could not switch to ${device}.`);
+        renderDeviceStatus(status);
+        document.querySelector("#request-state").textContent = "Idle";
+      } catch (error) {
+        showError(error instanceof Error ? error.message : "Could not change inference device.");
+        document.querySelector("#request-state").textContent = "Error";
+      } finally {
+        deviceSwitching = false;
+        sendButton.disabled = busy;
+        for (const button of document.querySelectorAll(".device-button")) {
+          button.disabled = button.dataset.device === "cuda" && !cudaEnabled;
+        }
+        refreshDevice().catch(error => showError(error.message));
       }
     }
 
     async function refreshHealth() {
       const dot = document.querySelector("#status-dot");
       const status = document.querySelector("#status-text");
-      const deviceNote = document.querySelector("#device-note");
       try {
         const response = await fetch("/health", { cache: "no-store" });
         if (!response.ok) throw new Error("server not ready");
-        const health = await response.json();
+        await response.json();
         dot.className = "dot ready";
         status.textContent = "Local model ready";
-        deviceNote.className = `device-note ${health.device.includes("CUDA") ? "gpu" : ""}`;
-        deviceNote.textContent = `Inference device: ${health.device}. GPU telemetry is independent and reports the host GPU.`;
       } catch {
         dot.className = "dot error";
         status.textContent = "Local backend unavailable";
-        deviceNote.textContent = "Start the Rust local chat server to load SmolLM2 and enable inference.";
+        document.querySelector("#device-note").textContent = "Start the Rust local chat server to load SmolLM2 and enable inference.";
       }
     }
 
@@ -441,8 +515,12 @@
     document.querySelectorAll(".suggestion").forEach(button => {
       button.addEventListener("click", () => sendMessage(button.textContent));
     });
+    document.querySelectorAll(".device-button").forEach(button => {
+      button.addEventListener("click", () => switchDevice(button.dataset.device));
+    });
 
     refreshHealth();
+    refreshDevice().catch(error => showError(error.message));
     refreshGpu();
     setInterval(refreshGpu, 2000);
   </script>

@@ -11,13 +11,14 @@ use candle_transformers::{
     models::llama::{Cache, Llama, LlamaConfig, LlamaEosToks},
 };
 use clap::ValueEnum;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokenizers::Tokenizer;
 
 const DEFAULT_SYSTEM_PROMPT: &str =
     "You are a helpful AI assistant named SmolLM, trained by Hugging Face";
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
 pub enum DeviceChoice {
     #[default]
     Auto,
@@ -89,6 +90,10 @@ impl LocalSmolModel {
         } else {
             "CPU"
         }
+    }
+
+    pub fn is_cuda(&self) -> bool {
+        self.device.is_cuda()
     }
 
     pub fn generate<F>(
